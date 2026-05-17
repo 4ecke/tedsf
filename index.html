@@ -1,0 +1,1203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Peggle Blast</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#06061a;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{display:block;position:fixed;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ═══════════════════════════════════════════════
+//  CANVAS SETUP
+// ═══════════════════════════════════════════════
+const C = document.getElementById('c');
+const X = C.getContext('2d');
+const GW = 480, GH = 820;
+let SC = 1, OX = 0, OY = 0;
+
+function resize() {
+  const ww = window.innerWidth, wh = window.innerHeight;
+  SC = Math.min(ww / GW, wh / GH);
+  C.width  = Math.round(GW * SC);
+  C.height = Math.round(GH * SC);
+  C.style.left = (OX = (ww - C.width)  / 2) + 'px';
+  C.style.top  = (OY = (wh - C.height) / 2) + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+function gp(cx, cy) { return { x: (cx - OX) / SC, y: (cy - OY) / SC }; }
+
+// ═══════════════════════════════════════════════
+//  CONSTANTS
+// ═══════════════════════════════════════════════
+const HH = 52, CH = 76;           // hud height, controls height
+const PY0 = HH, PY1 = GH - CH;   // play area: y=52 → y=744
+const LX = GW / 2, LY = PY0 + 18; // launcher pos
+const BKY = PY1 - 14;             // bucket center y
+const BKW = 90, BKH = 20;
+const BKS = 145;                   // bucket speed px/s
+const BR = 8;                      // ball radius
+const PR = 10, PRS = 7;            // peg radius normal / small
+const GV = 900;                    // gravity px/s²
+const LS = 750;                    // launch speed
+const SBX = GW / 2, SBY = GH - CH / 2, SBR = 32; // shoot button
+
+// ═══════════════════════════════════════════════
+//  STARS (static background)
+// ═══════════════════════════════════════════════
+const STARS = Array.from({ length: 110 }, () => ({
+  x: Math.random() * GW, y: Math.random() * GH,
+  r: Math.random() * 1.6 + 0.3, a: 0.12 + Math.random() * 0.55
+}));
+
+// ═══════════════════════════════════════════════
+//  SEEDED RANDOM
+// ═══════════════════════════════════════════════
+function mkR(seed) {
+  let s = seed | 0;
+  return () => { s = Math.imul(s, 1664525) + 1013904223 | 0; return (s >>> 0) / 0x100000000; };
+}
+
+// ═══════════════════════════════════════════════
+//  LEVEL BUILDING HELPERS
+// ═══════════════════════════════════════════════
+function mp(x, y, t, r) { return { x, y, type: t, r: r || PR }; }
+
+function mRow(y, n, ts, xOff = 0, r = PR) {
+  const sp = (GW - 80) / Math.max(n - 1, 1);
+  return Array.from({ length: n }, (_, i) => mp(40 + xOff + i * sp, y, ts[i % ts.length], r));
+}
+
+function mCirc(cx, cy, rad, n, ts, r = PR) {
+  return Array.from({ length: n }, (_, i) => {
+    const a = (i / n) * Math.PI * 2;
+    return mp(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad, ts[i % ts.length], r);
+  });
+}
+
+function mArc(cx, cy, rad, n, a0, a1, ts, r = PR) {
+  return Array.from({ length: n }, (_, i) => {
+    const a = a0 + (n > 1 ? i / (n - 1) : 0.5) * (a1 - a0);
+    return mp(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad, ts[i % ts.length], r);
+  });
+}
+
+function mScat(n, ts, rnd, r = PR) {
+  return Array.from({ length: n }, (_, i) =>
+    mp(50 + rnd() * (GW - 100), 170 + rnd() * 490, ts[i % ts.length], r));
+}
+
+function prep(ps) {
+  ps = ps.filter(p =>
+    p.x >= p.r + 6 && p.x <= GW - p.r - 6 &&
+    p.y >= PY0 + p.r + 48 && p.y <= BKY - p.r - 18
+  );
+  const out = [];
+  for (const p of ps) {
+    let ok = true;
+    for (const q of out) {
+      const dx = p.x - q.x, dy = p.y - q.y;
+      if (dx * dx + dy * dy < (p.r + q.r + 3) ** 2) { ok = false; break; }
+    }
+    if (ok) out.push(p);
+  }
+  return out;
+}
+
+// ═══════════════════════════════════════════════
+//  POWERS
+//  spooky   – ball re-enters from top when it exits the bottom (once)
+//  fireball – hitting any peg detonates nearby pegs too; ball still bounces
+//  magnet   – ball gently curves toward the nearest orange peg
+//  phantom  – ball ghosts through all blue pegs, only reacts to orange / green / purple
+// ═══════════════════════════════════════════════
+const POWS = ['spooky', 'fireball', 'magnet', 'phantom'];
+const PCOL = { spooky: '#aa66ff', fireball: '#ff6600', magnet: '#ff44aa', phantom: '#44ffcc' };
+const PLAB = { spooky: 'SPOOKY BALL', fireball: 'FIREBALL', magnet: 'MAGNET BALL', phantom: 'PHANTOM BALL' };
+const PDESC = {
+  spooky:   'Ball returns from the top!',
+  fireball: 'Explodes nearby pegs!',
+  magnet:   'Pulls toward orange pegs!',
+  phantom:  'Passes through blue pegs!'
+};
+
+// ═══════════════════════════════════════════════
+//  25 LEVEL DEFINITIONS
+// ═══════════════════════════════════════════════
+function buildLv(n) {
+  const rnd = mkR(n * 1337 + 99);
+  const r = n < 12 ? PR : PRS;
+  const B = 'blue', O = 'orange', G = 'green';
+  const BO  = [B,B,B,O], BO2 = [B,O], BOG = [B,B,O,G], BOG2 = [B,O,G], OB = [O,B];
+  let ps = [];
+
+  /* ── Level layout switch ─────────────────────────────────── */
+  if (n === 0) {
+    // Simple three rows, easing the player in
+    ps = [...mRow(275, 8, BOG), ...mRow(390, 7, BO, 22, r), ...mRow(505, 6, BO, 0, r)];
+
+  } else if (n === 1) {
+    // Five staggered rows
+    for (let i = 0; i < 5; i++) ps.push(...mRow(225 + i * 105, 8, BOG, i % 2 * 26, r));
+
+  } else if (n === 2) {
+    // Arch / rainbow shape
+    ps = [
+      ...mArc(GW/2, 490, 210, 10, Math.PI+0.3, Math.PI*2-0.3, BOG, r),
+      ...mArc(GW/2, 375, 140, 8,  Math.PI+0.45, Math.PI*2-0.45, BO, r),
+      ...mRow(248, 6, BO, 20, r)
+    ];
+
+  } else if (n === 3) {
+    // Bullseye circle + centre peg
+    ps = [...mCirc(GW/2,400,185,12,BOG,r), ...mCirc(GW/2,400,88,7,BO,r), mp(GW/2,400,O,r)];
+
+  } else if (n === 4) {
+    // Offset hex grid
+    for (let row = 0; row < 5; row++)
+      for (let col = 0; col < 8; col++) {
+        const px = 55 + col * 56 + (row % 2) * 28, py = 208 + row * 100;
+        const t = (row*8+col)%6===0 ? O : (row*8+col)%9===0 ? G : B;
+        if (px < GW - 30) ps.push(mp(px, py, t, r));
+      }
+
+  } else if (n === 5) {
+    // Two side circles + lower circle + top row
+    ps = [
+      ...mCirc(GW*.3,368,112,9,BOG,r), ...mCirc(GW*.7,368,112,9,BOG,r),
+      ...mCirc(GW/2,570,82,6,BO,r),     ...mRow(208,7,BO,0,r)
+    ];
+
+  } else if (n === 6) {
+    // Zigzag scatter
+    for (let i = 0; i < 26; i++) {
+      const px = 52 + (i % 7) * 60 + (Math.floor(i/7) % 2) * 30;
+      const py = 192 + Math.floor(i/7) * 108 + (i % 2) * 54;
+      ps.push(mp(px, py, i%4===0 ? O : i%9===0 ? G : B, r));
+    }
+
+  } else if (n === 7) {
+    // Triple concentric rings
+    ps = [
+      ...mCirc(GW/2,402,212,16,BOG,r),
+      ...mCirc(GW/2,402,132,11,BO,r),
+      ...mCirc(GW/2,402,62, 6, OB,r)
+    ];
+
+  } else if (n === 8) {
+    // 6-arm star + outer ring
+    for (let arm = 0; arm < 6; arm++) {
+      const ba = (arm/6)*Math.PI*2 - Math.PI/2;
+      const t = arm%2===0 ? O : arm%3===0 ? G : B;
+      for (let d = 1; d <= 4; d++)
+        ps.push(mp(GW/2 + Math.cos(ba)*d*50, 400 + Math.sin(ba)*d*50, d===4?O:t, r));
+    }
+    ps.push(...mCirc(GW/2, 400, 232, 14, BO, r));
+
+  } else if (n === 9) {
+    // Dense hex field (smaller pegs start here)
+    for (let row = 0; row < 7; row++) {
+      const n2 = row%2===0 ? 9 : 8, xo = row%2===1 ? 28 : 0;
+      for (let col = 0; col < n2; col++) {
+        const px = 30 + xo + col*50, py = 170 + row*80;
+        ps.push(mp(px, py, (row*9+col)%5===0 ? O : (row*9+col)%7===0 ? G : B, PRS));
+      }
+    }
+
+  } else if (n === 10) {
+    // Two facing arches + connecting row
+    ps = [
+      ...mArc(GW/2, 290, 205, 11, Math.PI, Math.PI*2, BOG, r),
+      ...mRow(428, 9, BO, 0, r),
+      ...mArc(GW/2, 568, 178, 11, 0, Math.PI, BOG, r)
+    ];
+
+  } else if (n === 11) {
+    // Four corner clusters
+    [[132,258],[348,258],[132,522],[348,522]].forEach(([cx,cy],i) => {
+      ps.push(...mCirc(cx, cy, 92, 7, i%2 ? [O,B,G] : [B,O,G], r), mp(cx, cy, O, r));
+    });
+    ps.push(...mRow(408, 5, BO, 40, r));
+
+  } else if (n === 12) {
+    // Seeded scatter
+    ps = mScat(38, BOG2, rnd, r);
+
+  } else if (n === 13) {
+    // Pyramid / triangle
+    for (let row = 0; row < 8; row++) {
+      const n2 = row + 2, start = GW/2 - (n2-1)*32;
+      for (let col = 0; col < n2; col++) {
+        const px = start + col*64, py = 175 + row*68;
+        const t = (row===0||col===0||col===n2-1) ? O : col%3===0 ? G : B;
+        ps.push(mp(px, py, t, PRS));
+      }
+    }
+
+  } else if (n === 14) {
+    // Side-by-side circles (figure-eight)
+    ps = [
+      ...mCirc(GW*.35,392,142,11,BOG,PRS), ...mCirc(GW*.65,392,142,11,BOG,PRS),
+      ...mRow(224,8,BO,0,PRS),             ...mRow(565,8,BO,0,PRS)
+    ];
+
+  } else if (n === 15) {
+    // Grid with deliberate gaps
+    for (let row = 0; row < 6; row++)
+      for (let col = 0; col < 9; col++) {
+        const px = 28 + col*50, py = 180 + row*90;
+        const skip = (row===1||row===4) && col>=3 && col<=5;
+        if (!skip && px < GW-20)
+          ps.push(mp(px, py, (row*9+col)%5===0?O:(row*9+col)%8===0?G:B, PRS));
+      }
+
+  } else if (n === 16) {
+    // Double spiral
+    for (let i = 0; i < 28; i++) {
+      const a = (i/28)*Math.PI*4, rad = 55 + i*7;
+      const px = GW/2 + Math.cos(a)*rad, py = 392 + Math.sin(a)*rad*0.54;
+      ps.push(mp(px, py, i%4===0?O:i%7===0?G:B, PRS));
+    }
+
+  } else if (n === 17) {
+    // Four concentric rings
+    [218,148,80,35].forEach((rad, i) => {
+      const ns = [16,11,7,4][i];
+      const tss = [BOG, BO2, OB, [O]][i];
+      ps.push(...mCirc(GW/2, 402, rad, ns, tss, PRS));
+    });
+    ps.push(mp(GW/2, 402, O, PRS));
+
+  } else if (n === 18) {
+    // Cluster network
+    [[122,225],[358,225],[82,448],[242,390],[398,448],[162,590],[322,590]].forEach(([cx,cy],i) => {
+      ps.push(mp(cx, cy, i%3===0?O:i%4===0?G:B, PRS),
+              ...mCirc(cx, cy, 55, 5, [i%3===0?O:B, B], PRS));
+    });
+
+  } else if (n === 19) {
+    // Serpentine sweep
+    for (let i = 0; i < 35; i++) {
+      const row = Math.floor(i/7), col = i%7, dir = row%2 ? -1 : 1;
+      const px = dir===1 ? (56 + col*58) : (GW - 56 - col*58), py = 165 + row*88;
+      ps.push(mp(px, py, i%4===0?O:i%7===0?G:B, PRS));
+    }
+
+  } else if (n === 20) {
+    // Target rings + flanking rows
+    [198,130,64].forEach((rad, i) => {
+      ps.push(...mCirc(GW/2, 425, rad, [15,10,6][i], [BOG2,BO2,OB][i], PRS));
+    });
+    ps.push(mp(GW/2,425,O,PRS), ...mRow(224,8,BO,0,PRS), ...mRow(628,8,BO,0,PRS));
+
+  } else if (n === 21) {
+    // Cross + full outer ring + rows
+    for (let i = -3; i <= 3; i++) if (i !== 0) {
+      ps.push(mp(GW/2 + i*64, 422, Math.abs(i)%2?O:B, PRS));
+      ps.push(mp(GW/2, 422 + i*64, Math.abs(i)%2?O:B, PRS));
+    }
+    ps.push(...mCirc(GW/2,422,222,16,BOG2,PRS),
+            ...mRow(224,9,BO,0,PRS), ...mRow(638,9,BO,0,PRS));
+
+  } else if (n === 22) {
+    // Dense scatter
+    ps = mScat(50, BOG2, rnd, PRS);
+
+  } else if (n === 23) {
+    // Wall-to-wall alternating rows, high density
+    for (let row = 0; row < 9; row++)
+      for (let col = 0; col < 10; col++) {
+        const px = 25 + row%2*22 + col*44, py = 154 + row*64;
+        if (px < GW - 20)
+          ps.push(mp(px, py, (row*10+col)%4===0?O:(row*10+col)%9===0?G:B, PRS));
+      }
+
+  } else {
+    // Level 25 – complex multi-circle + row gauntlet
+    ps = [
+      ...mCirc(GW*.28,270,122,9,BOG2,PRS), ...mCirc(GW*.72,270,122,9,BOG2,PRS),
+      ...mCirc(GW/2, 442,158,12,BO2,  PRS),
+      ...mCirc(GW*.25,598,102,8,OB,   PRS), ...mCirc(GW*.75,598,102,8,OB,PRS),
+      ...mRow(685,10,BO,0,PRS),
+      mp(GW/2,442,O,PRS)
+    ];
+  }
+
+  /* ── Guarantee minimum peg counts ───────────────────────── */
+  if (ps.filter(p => p.type===G).length < 2) {
+    const bl = ps.filter(p => p.type===B);
+    if (bl.length > 3) {
+      bl[Math.floor(bl.length*.26)].type = G;
+      bl[Math.floor(bl.length*.74)].type = G;
+    }
+  }
+  const oc = ps.filter(p => p.type===O).length;
+  if (oc < 5) {
+    const bl = ps.filter(p => p.type===B);
+    const need = 5 - oc;
+    const step = Math.max(1, Math.floor(bl.length / Math.max(need, 1)));
+    for (let i = 0; i < Math.min(need, bl.length); i++)
+      if (bl[i * step]) bl[i * step].type = O;
+  }
+
+  ps = prep(ps);
+
+  // Purple peg: high-value bonus, repositions each shot
+  ps.push(mp(70 + (n*157) % (GW - 190) + 60, 218 + (n*113) % 368, 'purple', PR));
+
+  const balls = Math.max(7, 15 - Math.floor(n * .32));
+  return { pegs: ps, balls, power: POWS[n % 4], name: `Level ${n + 1}` };
+}
+
+const LEVELS = Array.from({ length: 25 }, (_, i) => buildLv(i));
+
+// ═══════════════════════════════════════════════
+//  GAME STATE
+// ═══════════════════════════════════════════════
+let SCREEN = 'title';
+let G = {};       // live game state
+let LCD = {};     // level-complete data
+
+function initGame(li) {
+  const lv = LEVELS[li];
+  G = {
+    li, lv,
+    score:    0,
+    balls:    lv.balls,
+    pegs:     lv.pegs.map(p => ({ ...p, hit: false, cooldown: 0, glow: 0, clearing: false, clearT: 0 })),
+    bls:      [],   // active ball objects
+    parts:    [],   // particles
+    fts:      [],   // floating score texts
+    bkt:      { x: GW / 2, dir: 1 },
+    angle:    Math.PI / 2,
+    aiming:   true,
+    power:    lv.power,
+    pwrUsed:  false,
+    spookyOn: false,
+    magnetOn: false,
+    phantomOn:false,
+    freeBall: false,
+    clearPhase: false,
+    clearTimer: 0,
+    orangeTotal: lv.pegs.filter(p => p.type === 'orange').length,
+    orangeHit:   0,
+    mult:         1,
+    slowMo:       false,
+    slowTimer:    0,
+    fever:        false,
+    shots:        0,
+  };
+  SCREEN = 'play';
+}
+
+// ═══════════════════════════════════════════════
+//  PROGRESS  (localStorage)
+// ═══════════════════════════════════════════════
+let PROG = { scores: Array(25).fill(0) };
+try {
+  const s = JSON.parse(localStorage.getItem('pgblast') || '{}');
+  if (s.scores) PROG.scores = s.scores;
+} catch (_) {}
+function saveProg() {
+  try { localStorage.setItem('pgblast', JSON.stringify(PROG)); } catch (_) {}
+}
+
+// ═══════════════════════════════════════════════
+//  INPUT
+// ═══════════════════════════════════════════════
+function inSB(x, y) { return (x-SBX)**2 + (y-SBY)**2 <= (SBR+10)**2; }
+
+function handleDown(x, y) {
+  if (SCREEN === 'play' && G.aiming) {
+    if (inSB(x, y)) shoot(); else updateAim(x, y);
+  }
+}
+function handleMove(x, y) {
+  if (SCREEN === 'play' && G.aiming && !inSB(x, y)) updateAim(x, y);
+}
+function handleUp(x, y) {
+  if (SCREEN === 'title')         titleClick(x, y);
+  else if (SCREEN === 'levelSelect') lsClick(x, y);
+  else if (SCREEN === 'levelComplete') lcClick(x, y);
+  else if (SCREEN === 'gameOver') goClick(x, y);
+}
+
+C.addEventListener('touchstart', e => { e.preventDefault(); const t=e.touches[0]; const g=gp(t.clientX,t.clientY); handleDown(g.x,g.y); }, { passive: false });
+C.addEventListener('touchmove',  e => { e.preventDefault(); const t=e.touches[0]; const g=gp(t.clientX,t.clientY); handleMove(g.x,g.y); }, { passive: false });
+C.addEventListener('touchend',   e => { e.preventDefault(); const t=e.changedTouches[0]; const g=gp(t.clientX,t.clientY); handleUp(g.x,g.y); }, { passive: false });
+C.addEventListener('mousedown',  e => { const g=gp(e.clientX,e.clientY); handleDown(g.x,g.y); });
+C.addEventListener('mousemove',  e => { const g=gp(e.clientX,e.clientY); handleMove(g.x,g.y); });
+C.addEventListener('mouseup',    e => { const g=gp(e.clientX,e.clientY); handleUp(g.x,g.y); });
+
+function updateAim(gx, gy) {
+  const dx = gx - LX, dy = gy - LY;
+  if (dx*dx + dy*dy < 22*22) return;
+  G.angle = Math.max(0.08, Math.min(Math.PI - 0.08, Math.atan2(dy, dx)));
+}
+
+// ═══════════════════════════════════════════════
+//  SHOOT
+// ═══════════════════════════════════════════════
+function shoot() {
+  if (!G.aiming || G.balls <= 0) return;
+  G.aiming = false;
+  G.balls--;
+  G.pwrUsed = false;
+  G.spookyOn = G.magnetOn = G.phantomOn = false;
+  G.shots++;
+
+  G.bls = [{
+    x: LX, y: LY,
+    vx: Math.cos(G.angle) * LS,
+    vy: Math.sin(G.angle) * LS,
+    r: BR, fire: false, spookyUsed: false, caught: false, removed: false
+  }];
+
+  // Warp purple peg to new random location each shot
+  const rnd = mkR((Date.now() * 13 + G.shots * 997) & 0x7fffffff);
+  const pp = G.pegs.find(p => p.type === 'purple' && !p.hit && !p.clearing);
+  if (pp) { pp.x = 62 + rnd() * (GW - 162); pp.y = 188 + rnd() * 420; }
+}
+
+// ═══════════════════════════════════════════════
+//  POWER ACTIVATION  (triggered by hitting a green peg)
+// ═══════════════════════════════════════════════
+function activePow() {
+  if (G.pwrUsed) return;
+  G.pwrUsed = true;
+  const col = PCOL[G.power];
+  switch (G.power) {
+    case 'spooky':
+      G.spookyOn = true;
+      addFT(GW/2, PY0+32, 'SPOOKY BALL!', col, 24);
+      break;
+    case 'fireball':
+      G.bls.forEach(b => b.fire = true);
+      addFT(GW/2, PY0+32, 'FIREBALL!', col, 24);
+      break;
+    case 'magnet':
+      G.magnetOn = true;
+      addFT(GW/2, PY0+32, 'MAGNET BALL!', col, 24);
+      break;
+    case 'phantom':
+      G.phantomOn = true;
+      addFT(GW/2, PY0+32, 'PHANTOM BALL!', col, 24);
+      break;
+  }
+  addPart(GW/2, PY0+65, col, 32);
+}
+
+// ═══════════════════════════════════════════════
+//  PHYSICS – update all active balls
+// ═══════════════════════════════════════════════
+function updateBalls(dt) {
+  const SS = 4, sdt = dt / SS;
+  for (let s = 0; s < SS; s++) {
+    for (const b of G.bls) {
+      if (b.removed) continue;
+
+      // ─── Magnet: pull toward nearest orange peg ───
+      if (G.magnetOn) {
+        let best = null, bd = Infinity;
+        for (const p of G.pegs) {
+          if (p.type !== 'orange' || p.hit || p.clearing) continue;
+          const d = (p.x-b.x)**2 + (p.y-b.y)**2;
+          if (d < bd) { bd = d; best = p; }
+        }
+        if (best) {
+          const dist = Math.sqrt(bd);
+          const str = Math.min(700, 22000 / (dist + 12));
+          b.vx += (best.x - b.x) / dist * str * sdt;
+          b.vy += (best.y - b.y) / dist * str * sdt;
+        }
+      }
+
+      // ─── Gravity + move ───────────────────────────
+      b.vy += GV * sdt;
+      b.x  += b.vx * sdt;
+      b.y  += b.vy * sdt;
+
+      // ─── Wall collisions ─────────────────────────
+      if (b.x - b.r < 0)   { b.x = b.r;      b.vx =  Math.abs(b.vx) * 0.99; }
+      if (b.x + b.r > GW)  { b.x = GW - b.r; b.vx = -Math.abs(b.vx) * 0.99; }
+      if (b.y - b.r < PY0) { b.y = PY0 + b.r; b.vy =  Math.abs(b.vy) * 0.99; }
+
+      // ─── Peg collisions ───────────────────────────
+      for (const p of G.pegs) {
+        if (p.clearing || p.hit || p.cooldown > 0) continue;
+        if (G.phantomOn && p.type === 'blue') continue; // Phantom passes through blue
+        const dx = b.x - p.x, dy = b.y - p.y;
+        const d2 = dx*dx + dy*dy, md = b.r + p.r;
+        if (d2 < md*md && d2 > 0.001) {
+          const dist = Math.sqrt(d2);
+          hitPeg(b, p, dx/dist, dy/dist, md);
+        }
+      }
+
+      // ─── Bucket catch ────────────────────────────
+      if (!b.caught && b.vy > 0 && b.y + b.r >= BKY - BKH/2) {
+        b.caught = true;
+        if (Math.abs(b.x - G.bkt.x) <= BKW/2) {
+          G.freeBall = true;
+          addFT(G.bkt.x, BKY - 36, 'FREE BALL!', '#ffff00', 22);
+          addPart(G.bkt.x, BKY, '#ffff00', 38);
+        }
+      }
+
+      // ─── Exit / Spooky ───────────────────────────
+      if (b.y - b.r > PY1 + 28) {
+        if (G.spookyOn && !b.spookyUsed) {
+          b.spookyUsed = true;
+          b.y = PY0 + b.r + 6;
+          b.caught = false;
+          addPart(b.x, PY0 + b.r + 15, PCOL.spooky, 18);
+        } else {
+          b.removed = true;
+        }
+      }
+    }
+  }
+  G.bls = G.bls.filter(b => !b.removed);
+}
+
+// ═══════════════════════════════════════════════
+//  HIT PEG
+// ═══════════════════════════════════════════════
+function hitPeg(b, p, nx, ny, md) {
+  // Push ball out of overlap
+  b.x = p.x + nx * md;
+  b.y = p.y + ny * md;
+
+  p.hit = true; p.glow = 2.8; p.cooldown = 0.1;
+
+  // Score
+  scoreP(p, p.x, p.y);
+  addPart(p.x, p.y, pegCol(p.type), 10);
+
+  // ─── Fireball: area detonation ────────────────
+  if (b.fire) {
+    const FR = 70;
+    G.pegs.forEach(q => {
+      if (!q.hit && !q.clearing) {
+        const d2 = (q.x - b.x)**2 + (q.y - b.y)**2;
+        if (d2 <= FR*FR) {
+          q.hit = true; q.glow = 1.6;
+          scoreP(q, q.x, q.y);
+          addPart(q.x, q.y, '#ff6600', 14);
+        }
+      }
+    });
+    addPart(b.x, b.y, '#ffaa00', 22);
+  }
+
+  // ─── Elastic bounce (all powers still bounce) ─
+  const dot = b.vx*nx + b.vy*ny;
+  if (dot < 0) {
+    b.vx -= 2 * dot * nx * 0.97;
+    b.vy -= 2 * dot * ny * 0.97;
+    // Keep minimum speed so it doesn't die out
+    const spd = Math.sqrt(b.vx*b.vx + b.vy*b.vy);
+    if (spd < 260) { const f = 260/spd; b.vx *= f; b.vy *= f; }
+  }
+
+  // ─── Green peg triggers power ─────────────────
+  if (p.type === 'green') activePow();
+
+  // ─── Slow-motion on last 3 orange pegs ────────
+  const ol = G.pegs.filter(q => q.type==='orange' && !q.hit && !q.clearing).length;
+  if (ol <= 3 && !G.slowMo) { G.slowMo = true; G.slowTimer = 7; }
+
+  // ─── Fever on final orange peg hit ────────────
+  if (ol === 0 && !G.fever) {
+    G.fever = true;
+    addFT(GW/2, GH/2 - 60, 'EXTREME FEVER!', '#ffdd00', 36);
+    addPart(GW/2, GH/2, '#ffcc00', 55);
+  }
+}
+
+// ═══════════════════════════════════════════════
+//  SHOT CLEARING PHASE
+// ═══════════════════════════════════════════════
+function startClear() {
+  G.clearPhase = true; G.clearTimer = 0.58;
+  let any = false;
+  G.pegs.forEach(p => {
+    if (p.hit && !p.clearing) {
+      p.clearing = true; p.clearT = 0; any = true;
+      addPart(p.x, p.y, pegCol(p.type), 18);
+    }
+  });
+  if (!any) finishClear();
+}
+
+function finishClear() {
+  G.clearPhase = false;
+  G.pegs = G.pegs.filter(p => !p.clearing);
+  if (G.freeBall) { G.balls++; G.freeBall = false; }
+  const ol = G.pegs.filter(p => p.type === 'orange').length;
+  if (ol === 0)         { onWin();  return; }
+  if (G.balls <= 0)     { onLose(); return; }
+  G.aiming = true; G.slowMo = false; G.pwrUsed = false;
+}
+
+// ═══════════════════════════════════════════════
+//  WIN / LOSE
+// ═══════════════════════════════════════════════
+function onWin() {
+  const bb = G.balls * 1000, total = G.score + bb;
+  if (total > PROG.scores[G.li]) { PROG.scores[G.li] = total; saveProg(); }
+  LCD = { score: G.score, bb, total, li: G.li, conf: mkConf(), timer: 0 };
+  setTimeout(() => { SCREEN = 'levelComplete'; }, 650);
+}
+function onLose() {
+  setTimeout(() => { SCREEN = 'gameOver'; }, 520);
+}
+
+function mkConf() {
+  const cols = ['#ff4455','#44ff88','#4488ff','#ffee44','#ff88ff','#44ffff'];
+  return Array.from({ length: 75 }, () => ({
+    x: Math.random()*GW, y: -35 - Math.random()*GH*.38,
+    vx: (Math.random()-.5)*135, vy: 92 + Math.random()*155,
+    r: 3 + Math.random()*5, col: cols[Math.floor(Math.random()*6)],
+    rot: Math.random()*Math.PI*2, rv: (Math.random()-.5)*6
+  }));
+}
+
+// ═══════════════════════════════════════════════
+//  SCORING
+// ═══════════════════════════════════════════════
+function pegCol(t) {
+  return t==='orange'?'#ff8800':t==='green'?'#44ee44':t==='purple'?'#cc44ff':'#4499ff';
+}
+function scoreP(p, x, y) {
+  const base = p.type==='orange'?500 : p.type==='purple'?1000 : p.type==='green'?150 : 100;
+  const pts = base * G.mult;
+  G.score += pts;
+  if (p.type === 'orange') {
+    G.orangeHit++;
+    const f = G.orangeHit / G.orangeTotal;
+    G.mult = f>=.75 ? 10 : f>=.5 ? 5 : f>=.25 ? 2 : 1;
+  }
+  addFT(x, y - 10, '+' + pts.toLocaleString(), pegCol(p.type), 15);
+}
+
+// ═══════════════════════════════════════════════
+//  PARTICLES + FLOATING TEXTS
+// ═══════════════════════════════════════════════
+function addPart(x, y, col, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random()*Math.PI*2, sp = 55 + Math.random()*185;
+    const lf = 0.4 + Math.random()*0.5;
+    G.parts.push({ x, y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp-45, lf, ml: lf, col, r: 2+Math.random()*3.5 });
+  }
+  if (G.parts.length > 220) G.parts.splice(0, G.parts.length - 220);
+}
+function addFT(x, y, txt, col, sz = 18) {
+  G.fts.push({ x, y, txt, col, sz, lf: 1.4, ml: 1.4, vy: -60 });
+}
+function updateParts(dt) {
+  G.parts = G.parts.filter(p => { p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=310*dt; p.lf-=dt; return p.lf>0; });
+  G.fts   = G.fts.filter(t =>   { t.y+=t.vy*dt; t.lf-=dt; return t.lf>0; });
+}
+
+// ═══════════════════════════════════════════════
+//  TRAJECTORY PREVIEW
+// ═══════════════════════════════════════════════
+function calcTraj(angle) {
+  const pts = [], dtS = 1/120;
+  let x = LX, y = LY, vx = Math.cos(angle)*LS, vy = Math.sin(angle)*LS, wb = 0;
+
+  for (let i = 0; i < 420; i++) {
+    x += vx*dtS; y += vy*dtS; vy += GV*dtS;
+    if (x-BR<0)   { x=BR;    vx= Math.abs(vx); wb++; }
+    if (x+BR>GW)  { x=GW-BR; vx=-Math.abs(vx); wb++; }
+    if (y-BR<PY0) { y=PY0+BR; vy=Math.abs(vy); }
+    if (wb > 5 || y > BKY+28) break;
+    if (i % 4 === 0) pts.push({ x, y });
+    // Stop preview at first peg it would hit
+    for (const p of G.pegs) {
+      if (p.hit || p.clearing) continue;
+      if (G.phantomOn && p.type==='blue') continue;
+      if ((x-p.x)**2+(y-p.y)**2 < (BR+p.r)**2) { pts.push({x,y}); return pts; }
+    }
+  }
+  return pts;
+}
+
+// ═══════════════════════════════════════════════
+//  UPDATE (main game tick)
+// ═══════════════════════════════════════════════
+function update(dt) {
+  const rdt = dt;
+  if (G.slowMo) { dt *= 0.28; G.slowTimer -= rdt; if (G.slowTimer<=0) G.slowMo=false; }
+
+  // Bucket
+  G.bkt.x += BKS * G.bkt.dir * dt;
+  if (G.bkt.x + BKW/2 > GW-5) { G.bkt.x = GW-5-BKW/2; G.bkt.dir=-1; }
+  if (G.bkt.x - BKW/2 < 5)    { G.bkt.x = 5+BKW/2;    G.bkt.dir= 1; }
+
+  // Peg timers
+  G.pegs.forEach(p => {
+    if (p.cooldown>0) p.cooldown -= rdt;
+    if (p.glow>0)     p.glow     -= rdt;
+    if (p.clearing)   p.clearT   += rdt;
+  });
+
+  // Clearing phase countdown
+  if (G.clearPhase) { G.clearTimer -= rdt; if (G.clearTimer<=0) finishClear(); }
+
+  // Balls flying
+  if (!G.clearPhase && G.bls.length > 0) {
+    updateBalls(dt);
+    if (G.bls.length === 0) startClear();
+  }
+
+  updateParts(rdt);
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW HELPERS
+// ═══════════════════════════════════════════════
+function rrect(x, y, w, h, r_) {
+  X.beginPath();
+  X.moveTo(x+r_,y); X.lineTo(x+w-r_,y); X.arcTo(x+w,y,x+w,y+r_,r_);
+  X.lineTo(x+w,y+h-r_); X.arcTo(x+w,y+h,x+w-r_,y+h,r_);
+  X.lineTo(x+r_,y+h); X.arcTo(x,y+h,x,y+h-r_,r_);
+  X.lineTo(x,y+r_); X.arcTo(x,y,x+r_,y,r_);
+  X.closePath();
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: BACKGROUND
+// ═══════════════════════════════════════════════
+function drawBg(fever) {
+  const g = X.createLinearGradient(0,0,0,GH);
+  if (fever) { g.addColorStop(0,'#1a0018'); g.addColorStop(1,'#2e0030'); }
+  else        { g.addColorStop(0,'#06061a'); g.addColorStop(1,'#0c0c2a'); }
+  X.fillStyle = g; X.fillRect(0,0,GW,GH);
+  STARS.forEach(s => {
+    X.beginPath(); X.arc(s.x,s.y,s.r,0,Math.PI*2);
+    X.fillStyle=`rgba(255,255,255,${s.a})`; X.fill();
+  });
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: PEGS
+// ═══════════════════════════════════════════════
+function drawPegs() {
+  G.pegs.forEach(p => {
+    const col = pegCol(p.type);
+    const fade = p.clearing ? Math.max(0, 1 - p.clearT/0.58) : 1;
+    const sc_  = p.clearing ? 1 + (p.clearT/0.58)*0.55 : 1;
+
+    X.save();
+    X.globalAlpha = fade;
+    X.translate(p.x, p.y);
+    X.scale(sc_, sc_);
+
+    const glowing = p.hit || p.glow>0;
+    X.shadowColor = glowing ? '#ffffff' : (p.type==='orange'||p.type==='purple') ? col : 'transparent';
+    X.shadowBlur  = glowing ? 28 : (p.type==='orange'?10:p.type==='purple'?14:0);
+
+    X.beginPath(); X.arc(0,0,p.r,0,Math.PI*2);
+    X.fillStyle = p.hit ? '#ffffff' : col; X.fill();
+
+    // Inner highlight
+    X.shadowBlur=0; X.shadowColor='transparent';
+    X.beginPath(); X.arc(-p.r*.28,-p.r*.28,p.r*.36,0,Math.PI*2);
+    X.fillStyle='rgba(255,255,255,0.42)'; X.fill();
+
+    X.restore();
+  });
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: BALL
+// ═══════════════════════════════════════════════
+function drawBall(b) {
+  const isMag = G.magnetOn, isPh = G.phantomOn, isSp = G.spookyOn;
+  X.save();
+  X.shadowColor = b.fire   ? '#ff6600'   :
+                  isMag    ? PCOL.magnet  :
+                  isPh     ? PCOL.phantom :
+                  isSp     ? PCOL.spooky  : 'rgba(180,210,255,0.8)';
+  X.shadowBlur = b.fire ? 30 : 18;
+
+  const gr = X.createRadialGradient(b.x-b.r*.3, b.y-b.r*.3, 0, b.x, b.y, b.r);
+  if (b.fire) {
+    gr.addColorStop(0,'#ffff55'); gr.addColorStop(.5,'#ff6600'); gr.addColorStop(1,'#cc1100');
+  } else if (isMag) {
+    gr.addColorStop(0,'#ffaadd'); gr.addColorStop(.6,'#ff44aa'); gr.addColorStop(1,'#aa1166');
+  } else if (isPh) {
+    gr.addColorStop(0,'#aaffee'); gr.addColorStop(.6,'#44ffcc'); gr.addColorStop(1,'#00aa88');
+  } else if (isSp) {
+    gr.addColorStop(0,'#ddaaff'); gr.addColorStop(.6,'#9944ff'); gr.addColorStop(1,'#551199');
+  } else {
+    gr.addColorStop(0,'#ffffff'); gr.addColorStop(.6,'#ccdeff'); gr.addColorStop(1,'#8899cc');
+  }
+
+  X.beginPath(); X.arc(b.x,b.y,b.r,0,Math.PI*2); X.fillStyle=gr; X.fill();
+  X.shadowBlur=0; X.restore();
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: LAUNCHER CANNON
+// ═══════════════════════════════════════════════
+function drawLauncher() {
+  X.save();
+  X.translate(LX, LY);
+  X.rotate(G.angle - Math.PI/2);
+
+  // Barrel
+  X.fillStyle='#777'; X.fillRect(-7,-38,14,38);
+  X.fillStyle='#bbb'; X.fillRect(-5,-36,10,34);
+  X.fillStyle='#555'; X.fillRect(-8,-38,16,8); // muzzle band
+
+  // Base disc
+  X.beginPath(); X.arc(0,0,13,0,Math.PI*2); X.fillStyle='#667'; X.fill();
+  X.beginPath(); X.arc(-3,-3,5,0,Math.PI*2); X.fillStyle='#99a'; X.fill();
+
+  X.restore();
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: TRAJECTORY DOTS
+// ═══════════════════════════════════════════════
+function drawTraj() {
+  if (!G.aiming || G.bls.length > 0) return;
+  const pts = calcTraj(G.angle);
+  for (let i = 0; i < pts.length; i++) {
+    if (i % 3 !== 0) continue;
+    const a = (1 - i/pts.length) * 0.72;
+    X.beginPath(); X.arc(pts[i].x, pts[i].y, 2.5, 0, Math.PI*2);
+    X.fillStyle = `rgba(255,255,255,${a.toFixed(2)})`; X.fill();
+  }
+  if (pts.length > 0) {
+    const last = pts[pts.length-1];
+    X.beginPath(); X.arc(last.x, last.y, 5, 0, Math.PI*2);
+    X.fillStyle='rgba(255,210,80,0.88)'; X.fill();
+  }
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: BUCKET
+// ═══════════════════════════════════════════════
+function drawBucket() {
+  const bx = G.bkt.x - BKW/2, by = BKY - BKH/2;
+  const near = G.bls.some(b => b.y > BKY-115 && Math.abs(b.x-G.bkt.x) < BKW/2+55);
+  X.shadowColor = near ? '#ffff44' : 'rgba(50,80,255,0.4)';
+  X.shadowBlur  = near ? 28 : 10;
+  rrect(bx,by,BKW,BKH,7); X.fillStyle = near?'#ffee55':'#3366dd'; X.fill();
+  rrect(bx+4,by+4,BKW-8,BKH-8,4); X.fillStyle='rgba(0,0,50,0.35)'; X.fill();
+  X.shadowBlur=0; X.shadowColor='transparent';
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: HUD (top bar)
+// ═══════════════════════════════════════════════
+function drawHUD() {
+  X.fillStyle='rgba(4,4,22,0.93)'; X.fillRect(0,0,GW,HH);
+  X.fillStyle='rgba(255,255,255,0.06)'; X.fillRect(0,HH-1,GW,1);
+
+  // Score (centre)
+  const scoreStr = G.score.toLocaleString() + (G.mult>1 ? '  ×'+G.mult : '');
+  X.font='bold 24px Georgia,serif'; X.textAlign='center';
+  X.shadowColor='rgba(255,210,0,0.55)'; X.shadowBlur=12;
+  X.fillStyle='#ffdd44'; X.fillText(scoreStr, GW/2, 34);
+  X.shadowBlur=0;
+
+  // Level name (left)
+  X.font='bold 13px Arial,sans-serif'; X.textAlign='left';
+  X.fillStyle='#9999bb'; X.fillText(G.lv.name, 10, 20);
+  X.font='11px Arial'; X.fillStyle=PCOL[G.power];
+  X.fillText(PLAB[G.power] + (G.pwrUsed?' ✓':''), 10, 36);
+
+  // Balls + orange left (right)
+  const ol = G.pegs.filter(p => p.type==='orange' && !p.hit && !p.clearing).length;
+  X.textAlign='right';
+  X.font='bold 14px Arial'; X.fillStyle='#ffffff'; X.fillText('×'+G.balls+' balls', GW-10, 20);
+  X.font='11px Arial'; X.fillStyle='#ff9944'; X.fillText(ol+' orange left', GW-10, 36);
+
+  // Orange progress bar
+  const prog = G.orangeTotal>0 ? (G.orangeTotal-ol)/G.orangeTotal : 0;
+  X.fillStyle='rgba(255,255,255,0.1)'; X.fillRect(0,HH-4,GW,4);
+  X.fillStyle='#ff8800'; X.fillRect(0,HH-4,GW*prog,4);
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: CONTROLS (bottom bar)
+// ═══════════════════════════════════════════════
+function drawControls() {
+  X.fillStyle='rgba(4,4,22,0.96)'; X.fillRect(0,PY1,GW,CH);
+  X.fillStyle='rgba(255,255,255,0.06)'; X.fillRect(0,PY1,GW,1);
+
+  // Power info (left)
+  X.font='bold 12px Arial'; X.textAlign='left';
+  X.fillStyle=PCOL[G.power]; X.fillText(PLAB[G.power], 12, PY1+22);
+  X.font='10px Arial'; X.fillStyle='rgba(180,180,220,0.65)';
+  X.fillText(PDESC[G.power], 12, PY1+37);
+
+  // Shoot button
+  const can = G.aiming && G.balls > 0;
+  X.shadowColor = can?'rgba(80,255,130,0.65)':'transparent'; X.shadowBlur=can?22:0;
+
+  X.beginPath(); X.arc(SBX,SBY,SBR+5,0,Math.PI*2);
+  X.strokeStyle=can?'rgba(130,255,160,0.45)':'rgba(60,60,80,0.3)';
+  X.lineWidth=2; X.stroke();
+
+  const bg = X.createRadialGradient(SBX-8,SBY-8,0,SBX,SBY,SBR);
+  if (can) { bg.addColorStop(0,'#77ff99'); bg.addColorStop(1,'#118844'); }
+  else      { bg.addColorStop(0,'#3a3a55'); bg.addColorStop(1,'#1e1e30'); }
+  X.beginPath(); X.arc(SBX,SBY,SBR,0,Math.PI*2); X.fillStyle=bg; X.fill();
+  X.shadowBlur=0;
+
+  X.font='bold 14px Arial,sans-serif'; X.textAlign='center';
+  X.fillStyle=can?'#ffffff':'#555577'; X.fillText('SHOOT',SBX,SBY+5);
+
+  // Ball count right of button
+  X.font='bold 22px Georgia,serif'; X.textAlign='left';
+  X.fillStyle='#ffffff'; X.fillText('×'+G.balls, SBX+SBR+14, SBY+8);
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: PARTICLES + FLOATING TEXTS
+// ═══════════════════════════════════════════════
+function drawParts() {
+  G.parts.forEach(p => {
+    const a = Math.max(0, p.lf/p.ml);
+    X.save(); X.globalAlpha=a;
+    X.beginPath(); X.arc(p.x,p.y,p.r*Math.max(.1,a),0,Math.PI*2);
+    X.fillStyle=p.col; X.fill(); X.restore();
+  });
+  G.fts.forEach(t => {
+    const a = Math.min(1, t.lf/t.ml);
+    X.save(); X.globalAlpha=a;
+    X.font=`bold ${t.sz}px Georgia,serif`; X.textAlign='center';
+    X.fillStyle=t.col; X.fillText(t.txt, t.x, t.y);
+    X.restore();
+  });
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: FULL GAME FRAME
+// ═══════════════════════════════════════════════
+function drawGame() {
+  drawBg(G.fever);
+  if (G.slowMo) { X.fillStyle='rgba(80,40,200,0.05)'; X.fillRect(0,PY0,GW,PY1-PY0); }
+  drawTraj();
+  drawPegs();
+  drawBucket();
+  drawParts();
+  G.bls.forEach(b => drawBall(b));
+  drawLauncher();
+  drawHUD();
+  drawControls();
+}
+
+// ═══════════════════════════════════════════════
+//  DRAW: BUTTON HELPER
+// ═══════════════════════════════════════════════
+function drawBtn(cx, cy, w, h, txt, c1, c2) {
+  const x=cx-w/2, y=cy-h/2;
+  const g=X.createLinearGradient(x,y,x,y+h);
+  g.addColorStop(0,c1); g.addColorStop(1,c2);
+  rrect(x,y,w,h,12); X.fillStyle=g; X.fill();
+  rrect(x,y,w,h,12); X.strokeStyle='rgba(255,255,255,0.15)'; X.lineWidth=1; X.stroke();
+  X.font='bold 18px Georgia,serif'; X.textAlign='center';
+  X.fillStyle='#ffffff'; X.fillText(txt,cx,cy+6);
+}
+
+// ═══════════════════════════════════════════════
+//  SCREEN: TITLE
+// ═══════════════════════════════════════════════
+function drawTitle() {
+  drawBg(false);
+  X.textAlign='center';
+
+  // Main logo
+  X.font='bold 80px Georgia,serif';
+  X.shadowColor='#4488ff'; X.shadowBlur=40;
+  X.fillStyle='#ffffff'; X.fillText('PEGGLE',GW/2,228);
+  X.font='bold 46px Georgia,serif';
+  X.shadowColor='#ff8800'; X.shadowBlur=28;
+  X.fillStyle='#ff8800'; X.fillText('BLAST',GW/2,282);
+  X.shadowBlur=0;
+
+  X.font='15px Georgia,serif'; X.fillStyle='rgba(140,140,175,0.85)';
+  X.fillText('25 levels of peg-popping mayhem',GW/2,320);
+
+  // Power showcase
+  X.font='12px Arial'; 
+  Object.entries(PLAB).forEach(([k,v],i) => {
+    X.fillStyle=PCOL[k]; X.fillText(v,GW/2,358+i*19);
+  });
+
+  drawBtn(GW/2, 518, 212, 54, 'PLAY',   '#2255cc','#112288');
+  drawBtn(GW/2, 588, 212, 54, 'LEVELS', '#552288','#331155');
+
+  X.font='11px Arial'; X.fillStyle='rgba(100,100,145,0.7)';
+  X.fillText('Drag anywhere to aim  •  Tap SHOOT to fire',GW/2,GH-18);
+}
+function titleClick(x, y) {
+  if (Math.abs(x-GW/2)<106 && Math.abs(y-518)<27) initGame(0);
+  else if (Math.abs(x-GW/2)<106 && Math.abs(y-588)<27) SCREEN='levelSelect';
+}
+
+// ═══════════════════════════════════════════════
+//  SCREEN: LEVEL SELECT
+// ═══════════════════════════════════════════════
+function drawLevelSelect() {
+  drawBg(false);
+  X.fillStyle='rgba(4,4,22,0.88)'; X.fillRect(0,0,GW,GH);
+
+  X.font='bold 22px Georgia,serif'; X.textAlign='center';
+  X.fillStyle='#ffffff'; X.fillText('SELECT LEVEL',GW/2,40);
+
+  X.font='14px Arial'; X.textAlign='left'; X.fillStyle='rgba(120,120,170,0.9)';
+  X.fillText('< Back',14,40);
+
+  const cols=5, cellW=GW/cols, cellH=118, startY=62;
+
+  for (let i=0; i<25; i++) {
+    const col=i%cols, row=Math.floor(i/cols);
+    const cx=cellW*col+cellW/2, cy=startY+row*cellH+cellH/2;
+    const done=PROG.scores[i]>0, pw=LEVELS[i].power;
+
+    // Circle bg
+    X.beginPath(); X.arc(cx,cy-14,30,0,Math.PI*2);
+    X.fillStyle=done?'rgba(38,110,58,0.85)':'rgba(38,38,72,0.85)'; X.fill();
+    X.beginPath(); X.arc(cx,cy-14,30,0,Math.PI*2);
+    X.strokeStyle=done?'#44ff88':'rgba(88,88,160,0.55)'; X.lineWidth=2; X.stroke();
+
+    // Level number
+    X.font='bold 19px Arial'; X.textAlign='center';
+    X.fillStyle='#ffffff'; X.fillText(i+1,cx,cy-8);
+
+    // Power colour dot
+    X.beginPath(); X.arc(cx,cy+16,6,0,Math.PI*2);
+    X.fillStyle=PCOL[pw]; X.fill();
+
+    // Best score
+    if (done) {
+      X.font='9px Arial'; X.fillStyle='#88ffaa';
+      const sc=PROG.scores[i];
+      X.fillText(sc>=1000?Math.round(sc/1000)+'k':sc, cx, cy+34);
+    }
+  }
+
+  X.font='11px Arial'; X.textAlign='center'; X.fillStyle='rgba(140,140,190,0.6)';
+  X.fillText('Coloured dot = level power',GW/2,GH-12);
+}
+function lsClick(x, y) {
+  if (x<85 && y<58) { SCREEN='title'; return; }
+  const cols=5, cellW=GW/cols, cellH=118, startY=62;
+  for (let i=0; i<25; i++) {
+    const col=i%cols, row=Math.floor(i/cols);
+    const cx=cellW*col+cellW/2, cy=startY+row*cellH+cellH/2-14;
+    if ((x-cx)**2+(y-cy)**2<=34**2) { initGame(i); return; }
+  }
+}
+
+// ═══════════════════════════════════════════════
+//  SCREEN: LEVEL COMPLETE
+// ═══════════════════════════════════════════════
+function drawLevelComplete() {
+  drawBg(true);
+  X.fillStyle='rgba(0,0,15,0.84)'; X.fillRect(0,0,GW,GH);
+
+  // Confetti
+  LCD.timer += 1/60;
+  LCD.conf.forEach(c => {
+    c.x+=c.vx/60; c.y+=c.vy/60; c.rot+=c.rv/60;
+    if (c.y>GH+20) { c.y=-22; c.x=Math.random()*GW; }
+    X.save(); X.translate(c.x,c.y); X.rotate(c.rot);
+    X.fillStyle=c.col; X.fillRect(-c.r/2,-c.r/2,c.r,c.r); X.restore();
+  });
+
+  X.textAlign='center'; X.font='bold 50px Georgia,serif';
+  X.shadowColor='#ffdd00'; X.shadowBlur=35;
+  X.fillStyle='#ffdd44'; X.fillText('LEVEL CLEAR!',GW/2,185);
+  X.shadowBlur=0;
+
+  X.font='bold 18px Arial'; X.fillStyle='#ffffff';
+  X.fillText('Score:  '+LCD.score.toLocaleString(),GW/2,268);
+  X.fillText('Ball Bonus:  +'+LCD.bb.toLocaleString(),GW/2,302);
+  X.fillStyle='rgba(255,255,255,0.25)'; X.fillRect(GW/2-115,314,230,1);
+  X.font='bold 30px Georgia,serif'; X.fillStyle='#ffdd44';
+  X.fillText(LCD.total.toLocaleString(),GW/2,356);
+
+  if (LCD.total === PROG.scores[LCD.li]) {
+    X.font='bold 14px Arial'; X.fillStyle='#44ffaa'; X.fillText('NEW BEST!',GW/2,383);
+  }
+
+  drawBtn(GW/2,448,222,54,LCD.li<24?'NEXT LEVEL':'YOU WIN!','#2266dd','#112266');
+  drawBtn(GW/2,518,222,50,'LEVEL SELECT','#553388','#331166');
+}
+function lcClick(x, y) {
+  if (Math.abs(x-GW/2)<111&&Math.abs(y-448)<27)
+    LCD.li<24 ? initGame(LCD.li+1) : (SCREEN='levelSelect');
+  else if (Math.abs(x-GW/2)<111&&Math.abs(y-518)<25) SCREEN='levelSelect';
+}
+
+// ═══════════════════════════════════════════════
+//  SCREEN: GAME OVER
+// ═══════════════════════════════════════════════
+function drawGameOver() {
+  drawBg(false);
+  X.fillStyle='rgba(0,0,12,0.92)'; X.fillRect(0,0,GW,GH);
+
+  X.textAlign='center'; X.font='bold 52px Georgia,serif';
+  X.shadowColor='#ff2222'; X.shadowBlur=28;
+  X.fillStyle='#ff4444'; X.fillText('OUT OF BALLS',GW/2,235);
+  X.shadowBlur=0;
+
+  const ol = G.pegs ? G.pegs.filter(p=>p.type==='orange'&&!p.hit&&!p.clearing).length : 0;
+  X.font='bold 20px Arial'; X.fillStyle='#ffffff';
+  X.fillText('Score: '+G.score.toLocaleString(),GW/2,308);
+  X.font='15px Arial'; X.fillStyle='#ff9944';
+  X.fillText(ol+' orange peg'+(ol!==1?'s':'')+' remaining',GW/2,342);
+
+  drawBtn(GW/2,418,212,54,'TRY AGAIN',   '#cc2222','#881111');
+  drawBtn(GW/2,488,212,50,'LEVEL SELECT','#553388','#331166');
+}
+function goClick(x, y) {
+  if (Math.abs(x-GW/2)<106&&Math.abs(y-418)<27) initGame(G.li);
+  else if (Math.abs(x-GW/2)<106&&Math.abs(y-488)<25) SCREEN='levelSelect';
+}
+
+// ═══════════════════════════════════════════════
+//  MAIN DRAW DISPATCH
+// ═══════════════════════════════════════════════
+function draw() {
+  X.save(); X.scale(SC, SC);
+  if      (SCREEN==='play')          drawGame();
+  else if (SCREEN==='title')         drawTitle();
+  else if (SCREEN==='levelSelect')   drawLevelSelect();
+  else if (SCREEN==='levelComplete') drawLevelComplete();
+  else if (SCREEN==='gameOver')      drawGameOver();
+  X.restore();
+}
+
+// ═══════════════════════════════════════════════
+//  GAME LOOP
+// ═══════════════════════════════════════════════
+let lastT = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (ts - lastT) / 1000);
+  lastT = ts;
+  if (SCREEN === 'play') update(dt);
+  draw();
+}
+requestAnimationFrame(ts => { lastT = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
